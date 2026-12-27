@@ -160,7 +160,7 @@
   }
 
   // ===== toast =====
-  function toast(message, kind) {
+  function toast(message, kind, ms) {
     var t = document.createElement("div");
     t.className = "toast " + (kind === "err" ? "err" : "ok");
     t.textContent = message;
@@ -169,7 +169,7 @@
     setTimeout(function () {
       t.classList.remove("show");
       setTimeout(function () { t.remove(); }, 320);
-    }, 3000);
+    }, ms || 3000);
   }
 
   // ===== 连接状态 =====
@@ -1118,19 +1118,54 @@
     }
   }
 
+  // 手动触发后等本轮结束：轮询 /api/crons 直到 running=false 且 last_run 变化
+  async function waitCronDone(name, prevRun, timeoutMs) {
+    var started = Date.now();
+    var sawRunning = false;
+    while (Date.now() - started < timeoutMs) {
+      await new Promise(function (r) { setTimeout(r, 700); });
+      var rows;
+      try { rows = await fetchCrons(); } catch (e) { continue; }
+      var row = null;
+      for (var i = 0; i < rows.length; i++) {
+        if (rows[i].name === name) { row = rows[i]; break; }
+      }
+      if (!row) return null;
+      if (row.running) { sawRunning = true; continue; }
+      if (sawRunning || row.last_run !== prevRun) return row;
+    }
+    return null;
+  }
+
   async function runCron(name, btn) {
     if (cronRunPending.has(name)) return;
+    var cur = cronData.get(name) || {};
+    var label = cur.display || name;
+    var prevRun = typeof cur.last_run === "number" ? cur.last_run : null;
+    var timeoutMs = ((cur.timeout_sec || 300) + 20) * 1000;
     cronRunPending.add(name);
-    if (btn) { btn.disabled = true; btn.textContent = "已触发…"; }
+    if (btn) { btn.disabled = true; btn.textContent = "运行中…"; }
     try {
       var res = await api("POST", "/api/crons/" + encodeURIComponent(name) + "/run?via=manual");
       var data = await res.json().catch(function () { return {}; });
       if (!res.ok) throw new Error(data.message || ("HTTP " + res.status));
-      toast("已触发 " + name + "（结果稍后见卡片与登记簿）", "ok");
+      toast("▶ " + label + " 已开始运行…", "ok", 1500);
+      var row = await waitCronDone(name, prevRun, timeoutMs);
+      if (!row) {
+        toast("⏳ " + label + " 结果未知（仍在运行或超时），请稍后看卡片/「事件」", "err", 7000);
+      } else if (row.last_ok === true) {
+        var dur = fmtDur(row.last_dur_ms);
+        toast("✅ " + label + " 运行成功" + (dur ? "（" + dur + "）" : ""), "ok", 6000);
+      } else {
+        var why = (row.last_rc === null || row.last_rc === undefined)
+          ? "超时" : ("rc=" + row.last_rc);
+        toast("❌ " + label + " 运行失败（" + why + "）— 详情看「事件」", "err", 8000);
+      }
     } catch (e) {
-      toast("触发失败：" + (e && e.message ? e.message : "未知错误"), "err");
+      toast("触发失败：" + (e && e.message ? e.message : "未知错误"), "err", 5000);
     } finally {
       cronRunPending.delete(name);
+      if (btn && document.body.contains(btn)) btn.textContent = "▶ 立即运行";
     }
     poll(true);
   }
