@@ -2,6 +2,16 @@
 
 本文件记录 my-service 的版本发布历史。版本号在 `src/core/host.py` 的 `VERSION` 常量维护，与 git tag 同步。
 
+## v1.1.1（2026-12-31）
+
+### 修复
+
+- 面板「更新并重启」在旧宿主进程对象残留时不再卡住
+  - `pid_alive` 改为 OpenProcess + `GetExitCodeProcess`（`STILL_ACTIVE`）判定：进程已退出但句柄未释放（进程对象残留）不再被误判为运行中
+  - `start` / `status` 在 `host.pid` 指向已退出进程时不再误报「已在运行」
+  - 更新器等旧宿主退出超时（30 秒）后不再直接放弃：再确认一次，确认已退出则继续升级
+  - 更新器等待 / 确认 / 应用 / 启动过程写 `data/logs/updater.log`，方便排查
+
 ## v1.1.0（2026-12-31）
 
 ### 新增功能

@@ -21,7 +21,7 @@ from pathlib import Path
 
 from . import audit, update
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 
 CORE_DIR = Path(__file__).resolve().parent          # core/
 SRC_DIR = CORE_DIR.parent                            # src/
