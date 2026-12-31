@@ -5,6 +5,7 @@ import contextlib
 import io
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -20,6 +21,8 @@ from service_cli import (  # noqa: E402
     base_url,
     client_host,
     _fmt_last,
+    _updater_log,
+    _wait_old_host_exit,
     cmd_cron_run,
     cmd_crons,
     cmd_events,
@@ -312,6 +315,53 @@ class TestClientHost(unittest.TestCase):
             self.assertEqual(base_url(root), "http://127.0.0.1:4321")
         finally:
             shutil.rmtree(root, ignore_errors=True)
+
+
+class TestUpdaterWait(unittest.TestCase):
+    """更新器等旧宿主退出：退出码判死、超时再确认、updater.log 记录。"""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="ms-upd-"))
+        (self.root / "data" / "logs").mkdir(parents=True)
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def _log_text(self):
+        path = self.root / "data" / "logs" / "updater.log"
+        return path.read_text(encoding="utf-8") if path.is_file() else ""
+
+    def test_wait_returns_true_when_pid_gone(self):
+        with mock.patch("service_cli.pid_alive", return_value=False):
+            self.assertTrue(_wait_old_host_exit(12345, self.root, timeout=1.0))
+        self.assertIn("已退出", self._log_text())
+
+    def test_timeout_then_confirm_dead_continues(self):
+        # 超时（第一次检查仍判 alive）→ 再确认时已死 → 继续升级，不放弃
+        with mock.patch("service_cli.pid_alive", side_effect=[True, False]):
+            self.assertTrue(_wait_old_host_exit(12345, self.root, timeout=0))
+        log = self._log_text()
+        self.assertIn("等待超时", log)
+        self.assertIn("已退出，继续升级", log)
+
+    def test_timeout_confirm_alive_gives_up(self):
+        with mock.patch("service_cli.pid_alive", side_effect=[True, True]):
+            self.assertFalse(_wait_old_host_exit(12345, self.root, timeout=0))
+        self.assertIn("仍在运行，放弃升级", self._log_text())
+
+    def test_updater_log_appends(self):
+        _updater_log(self.root, "第一条")
+        _updater_log(self.root, "第二条")
+        log = self._log_text()
+        self.assertIn("第一条", log)
+        self.assertIn("第二条", log)
+        self.assertGreaterEqual(len(log.splitlines()), 2)
+
+    def test_exited_process_object_is_not_alive(self):
+        # Popen 持有句柄 → 子进程退出后进程对象仍残留；退出码判定应识别为已退出
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        proc.wait(timeout=30)
+        self.assertFalse(pid_alive(proc.pid))
 
 
 if __name__ == "__main__":

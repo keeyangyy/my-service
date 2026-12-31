@@ -63,3 +63,5 @@
 - 应用阶段失败：自动回滚，详情写 `data/update/last-error.json`
 - 旧代码备份在 `data/bak/code-prev/`，需要时手工搬回
 - 应用锁 `data/update/apply.lock` 防止更新器与 `run\start.ps1` 并发替换
+- 更新器过程写 `data/logs/updater.log`（等待旧宿主 / 超时再确认 / 应用 / 启动各步）
+- 等旧宿主退出 30 秒超时后不直接放弃：再确认一次（`pid_alive` 按退出码 `STILL_ACTIVE` 判定，已退出但进程对象残留不算运行中），确认已退出则继续升级；确认仍在运行才放弃

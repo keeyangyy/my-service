@@ -34,6 +34,7 @@ CREATE_NO_WINDOW = 0x08000000
 DETACHED_PROCESS = 0x00000008
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+STILL_ACTIVE = 259              # GetExitCodeProcess：仍在运行的退出码
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 1236
 START_WAIT_TENTHS = 30          # 等待宿主写 host.pid 的上限（3 秒）
@@ -77,16 +78,33 @@ def read_pid(data_root: Path) -> int | None:
 
 
 def pid_alive(pid: int) -> bool:
-    """OpenProcess 探测（不借子进程；等价 ps1 的 Get-Process -Id）。"""
+    """进程是否仍在运行（OpenProcess + 退出码判定）。
+
+    已退出的进程若还有句柄未关闭（进程对象残留），OpenProcess 仍可能成功——
+    再用 GetExitCodeProcess 看退出码是否 STILL_ACTIVE，残留对象不算「在运行」。
+    """
     try:
-        handle = ctypes.windll.kernel32.OpenProcess(
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p,
+                                                ctypes.POINTER(ctypes.c_ulong)]
+        kernel32.GetExitCodeProcess.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        handle = kernel32.OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     except (AttributeError, OSError):
         return False
     if not handle:
         return False
-    ctypes.windll.kernel32.CloseHandle(handle)
-    return True
+    try:
+        code = ctypes.c_ulong(0)
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return False
+        return code.value == STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def is_running(data_root: Path) -> int | None:
@@ -237,6 +255,37 @@ def cmd_update_apply(app: Path, data_root: Path) -> int:
     return 1
 
 
+def _updater_log(data_root: Path, text: str) -> None:
+    """更新器过程日志（data/logs/updater.log，追加）：等待旧宿主 / 确认 / 应用 / 启动各步。"""
+    path = Path(data_root) / "data" / "logs" / "updater.log"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {text}\n")
+    except OSError:
+        pass
+
+
+def _wait_old_host_exit(old: int, data_root: Path, timeout: float = 30.0) -> bool:
+    """等旧宿主退出；超时不直接放弃——再确认一次，确认已终止则继续（返回 True）。"""
+    began = time.time()
+    _updater_log(data_root, f"等待旧宿主 pid={old} 退出（上限 {timeout:g}s）")
+    deadline = began + timeout
+    while time.time() < deadline and pid_alive(old):
+        time.sleep(0.2)
+    if not pid_alive(old):
+        _updater_log(data_root, f"旧宿主 pid={old} 已退出（等待 {time.time() - began:.1f}s）")
+        return True
+    # 超时：再确认是否真的还在运行（已死但进程对象残留不应阻止升级）
+    _updater_log(data_root, f"旧宿主 pid={old} 等待超时，再确认是否真在运行")
+    time.sleep(0.5)
+    if pid_alive(old):
+        _updater_log(data_root, f"确认旧宿主 pid={old} 仍在运行，放弃升级以免双实例")
+        return False
+    _updater_log(data_root, f"确认旧宿主 pid={old} 已退出，继续升级")
+    return True
+
+
 def cmd_apply_update_and_start(app: Path, data_root: Path) -> int:
     """面板「更新并重启」的落地动作：等旧宿主退出 → 应用升级 → 起新宿主。
 
@@ -246,21 +295,23 @@ def cmd_apply_update_and_start(app: Path, data_root: Path) -> int:
     from core import update
 
     old = read_pid(data_root)
-    if old:
-        deadline = time.time() + 30
-        while time.time() < deadline and pid_alive(old):
-            time.sleep(0.2)
-        if pid_alive(old):
-            print(f"旧宿主 pid={old} 未退出，放弃升级以免双实例", file=sys.stderr)
-            return 1
+    if old and not _wait_old_host_exit(old, data_root):
+        print(f"旧宿主 pid={old} 未退出，放弃升级以免双实例", file=sys.stderr)
+        return 1
     if (Path(data_root) / update.UPDATE_SUBDIR / "code.new").is_dir():
         result = update.apply_pending(data_root)
         if result.get("ok"):
+            _updater_log(data_root, f"已应用升级 v{result.get('version')}")
             print(f"已应用升级 v{result.get('version')}"
                   f"（旧代码备份: {result.get('backup')}）")
         else:
+            _updater_log(data_root, f"升级未生效: {result.get('error')}")
             print(f"升级未生效: {result.get('error')}", file=sys.stderr)
-    return cmd_start(app, data_root)
+    else:
+        _updater_log(data_root, "无暂存升级（code.new 不存在），按普通重启处理")
+    rc = cmd_start(app, data_root)
+    _updater_log(data_root, f"cmd_start 完成 rc={rc}")
+    return rc
 
 
 # ---------------------------------------------------------------- 服务管理（走宿主 HTTP API）
