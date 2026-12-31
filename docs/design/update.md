@@ -7,6 +7,8 @@
 1. **检查（只读）**：`GET /api/update/check` 拉 `latest.json`，返回新版本、安装包大小、更新说明（`notes_text`）与本次实际使用的更新源。**不下载任何包。**
 2. **下载并暂存（用户确认后）**：`POST /api/update/apply` 下载 zip → 校验 → 解压到 `data/update/code.new` 并写 `pending.json`。
 3. **重启应用**：宿主派生更新器，等旧进程退出后替换 `src/ web/ run/ docs/` 与三个文档，再起新宿主。
+   - **安装包部署**（无 `.git`）：整目录替换（旧目录挪到 `data/bak/code-prev/` 可回滚）
+   - **源码工作区**（有 `.git`）：覆盖式合并——只覆盖包内文件，保留工作区里包中没有的文件（`docs/design/` 等开发文档、`run/Dashboard.url`）；不写 `code-prev` 备份（git 可恢复/回滚）
 
 为什么必须两段：Windows 下运行中的代码目录被占用，只有「旧宿主已退出、新宿主尚未起来」这一瞬可以替换。
 
@@ -61,7 +63,7 @@
 ## 失败恢复
 
 - 应用阶段失败：自动回滚，详情写 `data/update/last-error.json`
-- 旧代码备份在 `data/bak/code-prev/`，需要时手工搬回
+- 旧代码备份在 `data/bak/code-prev/`，需要时手工搬回（仅安装包部署；源码工作区不写备份，用 git 恢复）
 - 应用锁 `data/update/apply.lock` 防止更新器与 `run\start.ps1` 并发替换
 - 更新器过程写 `data/logs/updater.log`（等待旧宿主 / 超时再确认 / 应用 / 启动各步）
 - 等旧宿主退出 30 秒超时后不直接放弃：再确认一次（`pid_alive` 按退出码 `STILL_ACTIVE` 判定，已退出但进程对象残留不算运行中），确认已退出则继续升级；确认仍在运行才放弃

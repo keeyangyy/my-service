@@ -191,6 +191,46 @@ class TestUpdate(unittest.TestCase):
         self.assertEqual((self.home / "src" / "server.py").read_text(encoding="utf-8"),
                          before, "拒绝替换时原代码必须原样")
 
+    def test_apply_pending_source_worktree_merges_and_keeps_local_docs(self):
+        """源码工作区：合并覆盖——保留包外文件（docs/design 等），不写 code-prev 备份。"""
+        (self.home / ".git").mkdir()
+        (self.home / "docs" / "design").mkdir(parents=True)
+        (self.home / "docs" / "design" / "cron.md").write_text("# dev doc\n", encoding="utf-8")
+        (self.home / "run").mkdir()
+        (self.home / "run" / "Dashboard.url").write_text("[InternetShortcut]\n",
+                                                         encoding="utf-8")
+        self._stage()
+        result = update.apply_pending(self.home)
+        self.assertTrue(result["ok"], result)
+        self.assertIn("src", result["applied"])
+        # 包外文件保留（docs/design 与机器生成的 Dashboard.url）
+        self.assertTrue((self.home / "docs" / "design" / "cron.md").is_file())
+        self.assertTrue((self.home / "run" / "Dashboard.url").is_file())
+        # 包内文件已覆盖
+        self.assertEqual((self.home / "src" / "server.py").read_text(encoding="utf-8"),
+                         "print('new')\n")
+        self.assertEqual((self.home / "docs" / "guide" / "usage.md").read_text(encoding="utf-8"),
+                         "new guide\n")
+        self.assertEqual((self.home / "README.md").read_text(encoding="utf-8"),
+                         "new readme\n")
+        # 源码工作区不写备份（git 可恢复）
+        self.assertFalse((self.home / "data" / "bak" / "code-prev").exists())
+        # 标记与暂存区清理干净
+        self.assertIsNone(update.pending_version(self.home))
+        self.assertFalse((self.home / "data" / "update" / "code.new").exists())
+
+    def test_apply_pending_source_worktree_failure_keeps_staging(self):
+        """合并覆盖失败：保留暂存区与 pending.json 供重试，错误写 last-error.json。"""
+        (self.home / ".git").mkdir()
+        self._stage()
+        with mock.patch("core.update.shutil.copytree", side_effect=OSError("boom")):
+            result = update.apply_pending(self.home)
+        self.assertFalse(result["ok"])
+        self.assertIn("合并覆盖失败", result["error"])
+        self.assertEqual(update.pending_version(self.home), "9.9.9")
+        self.assertTrue((self.home / "data" / "update" / "code.new").exists())
+        self.assertTrue((self.home / "data" / "update" / "last-error.json").exists())
+
     # ---- 代理与校验 ----
     def test_candidate_urls_proxy_first(self):
         url = "https://github.com/x/y/releases/download/v1/z.zip"

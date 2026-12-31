@@ -361,11 +361,15 @@ def apply_pending(home: Path) -> dict:
 
 
 def _apply_pending_locked(home: Path, upd: Path) -> dict:
-    """apply_pending 的实际替换（调用方已持有 apply.lock 并修正 cwd）。"""
-    flag = upd / "pending.json"
+    """apply_pending 的实际替换（调用方已持有 apply.lock 并修正 cwd）。
+
+    两种形态：
+    - 源码工作区（home 有 .git）：合并覆盖——只覆盖包内文件，保留工作区里包中没有的文件
+      （docs/design 等开发文档），不写 data/bak/code-prev（git 可恢复）；
+    - 安装包部署：整目录替换（旧目录挪到 data/bak/code-prev 可回滚）。
+    """
     new = upd / "code.new"
     version = pending_version(home) or ""
-    backup = home / BACKUP_SUBDIR / "code-prev"
     names = [n for n in CODE_DIRS + CODE_FILES if (new / n).exists()]
     if not names:
         return {"ok": False, "error": "暂存区为空（data/update/code.new 里没有清单项）"}
@@ -375,6 +379,46 @@ def _apply_pending_locked(home: Path, upd: Path) -> dict:
                                     and (staged_src / "core").is_dir()):
         return {"ok": False,
                 "error": "暂存的 src 不完整（缺 server.py 或 core/），已放弃替换"}
+    if is_source_worktree(home):
+        return _merge_pending_locked(home, upd, names, version)
+    return _swap_pending_locked(home, upd, names, version)
+
+
+def _merge_pending_locked(home: Path, upd: Path, names: list[str],
+                          version: str) -> dict:
+    """源码工作区：覆盖式合并（不删包外文件、不写备份，git 可恢复/回滚）。"""
+    flag = upd / "pending.json"
+    new = upd / "code.new"
+    done: list[str] = []
+    try:
+        for name in names:
+            staged = new / name
+            target = home / name
+            if staged.is_dir():
+                shutil.copytree(staged, target, dirs_exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(staged, target)
+            done.append(name)
+    except OSError as exc:
+        err = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "version": version,
+               "error": f"{type(exc).__name__}: {exc}", "done": done}
+        with contextlib.suppress(OSError):
+            (upd / "last-error.json").write_text(
+                json.dumps(err, ensure_ascii=False) + "\n", encoding="utf-8")
+        return {"ok": False, "error": f"合并覆盖失败（暂存区保留可重试）: {exc}"}
+    flag.unlink(missing_ok=True)
+    shutil.rmtree(new, ignore_errors=True)
+    return {"ok": True, "version": version, "applied": done,
+            "note": f"已升级到 v{version}（源码工作区合并覆盖，未删包外文件、未备份）"}
+
+
+def _swap_pending_locked(home: Path, upd: Path, names: list[str],
+                         version: str) -> dict:
+    """安装包部署：整目录替换（旧目录挪到 data/bak/code-prev 可回滚）。"""
+    flag = upd / "pending.json"
+    new = upd / "code.new"
+    backup = home / BACKUP_SUBDIR / "code-prev"
     shutil.rmtree(backup, ignore_errors=True)
     backup.mkdir(parents=True, exist_ok=True)
 
