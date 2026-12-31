@@ -621,5 +621,146 @@ class TestOrdering(unittest.TestCase):
                          ["c-task", "a-task", "b-task"])
 
 
+class TestJitter(unittest.TestCase):
+    """随机浮动 jitter_min：基准时刻 ± jitter_min/2 内随机到秒，夹紧当天。"""
+
+    def _spec(self, **sched):
+        box = _Sandbox()
+        self.addCleanup(box.cleanup)
+        box.put("t", schedule={"type": "daily", **sched},
+                settings={"state": "active"})
+        s = box.sched()
+        s.scan()
+        return s.specs["t"], box
+
+    def test_default_off(self):
+        spec, _ = self._spec(at=["20:00"])
+        self.assertEqual(spec.jitter_min, 0)
+        self.assertEqual(spec.jitter_sec, 0.0)
+        self.assertEqual(spec.schedule_desc, "每天 20:00")
+
+    def test_parse_ok_and_desc(self):
+        spec, _ = self._spec(at=["20:00", "21:30"], jitter_min=10)
+        self.assertTrue(spec.valid, spec.error)
+        self.assertEqual(spec.jitter_min, 10)
+        self.assertEqual(spec.jitter_sec, 600.0)
+        self.assertEqual(spec.schedule_desc, "每天 20:00, 21:30（随机 ±5 分钟）")
+
+    def test_parse_invalid(self):
+        for bad in (-1, 1.5, "5", True, 721):
+            spec, _ = self._spec(at=["20:00"], jitter_min=bad)
+            self.assertFalse(spec.valid, bad)
+            self.assertIn("jitter_min", spec.error or "")
+
+    def test_jitter_not_exceeding_adjacent_gap(self):
+        # 20:00 与 20:10 间隔 10 分钟 → jitter_min 最多 10
+        spec, _ = self._spec(at=["20:00", "20:10"], jitter_min=11)
+        self.assertFalse(spec.valid)
+        self.assertIn("相邻时点最小间隔", spec.error or "")
+        spec2, _ = self._spec(at=["20:00", "20:10"], jitter_min=10)
+        self.assertTrue(spec2.valid, spec2.error)
+
+    def test_jitter_within_range(self):
+        # 基准 20:00 ± 5 分钟 → [19:55:00, 20:05:00]
+        base = datetime(2026, 1, 1, 12, 0).timestamp()
+        lo = datetime(2026, 1, 1, 19, 55).timestamp()
+        hi = datetime(2026, 1, 1, 20, 5).timestamp()
+        for _ in range(200):
+            nxt = _next_daily([(20, 0)], base, 600.0)
+            self.assertGreaterEqual(nxt, lo)
+            self.assertLessEqual(nxt, hi)
+
+    def test_jitter_seconds_precision(self):
+        # 随机到秒：多次抽样不应全部落在同一秒
+        base = datetime(2026, 1, 1, 12, 0).timestamp()
+        seen = {int(_next_daily([(20, 0)], base, 600.0)) % 60 for _ in range(200)}
+        self.assertGreater(len(seen), 1)
+
+    def test_jitter_zero_unchanged(self):
+        base = datetime(2026, 1, 1, 12, 0).timestamp()
+        nxt = _next_daily([(20, 0)], base, 0.0)
+        self.assertEqual(nxt, datetime(2026, 1, 1, 20, 0).timestamp())
+
+    def test_jitter_clamped_to_day(self):
+        # 23:59 ± 5 分钟 → 夹紧到当天，不超过 23:59:59
+        base = datetime(2026, 1, 1, 12, 0).timestamp()
+        day_end = datetime(2026, 1, 1, 23, 59, 59).timestamp()
+        lo = datetime(2026, 1, 1, 23, 54).timestamp()
+        for _ in range(100):
+            nxt = _next_daily([(23, 59)], base, 600.0)
+            self.assertLessEqual(nxt, day_end)
+            self.assertGreaterEqual(nxt, lo)
+
+    def test_jitter_weekly(self):
+        base = datetime(2026, 11, 16, 8, 0).timestamp()   # 周一 08:00
+        lo = datetime(2026, 11, 16, 9, 25).timestamp()
+        hi = datetime(2026, 11, 16, 9, 35).timestamp()
+        for _ in range(100):
+            nxt = _next_weekly([0], [(9, 30)], base, 600.0)
+            self.assertGreaterEqual(nxt, lo)
+            self.assertLessEqual(nxt, hi)
+
+    def test_snapshot_has_jitter_min(self):
+        box = _Sandbox()
+        self.addCleanup(box.cleanup)
+        box.put("t", schedule={"type": "daily", "at": "20:00", "jitter_min": 10},
+                settings={"state": "active"})
+        s = box.sched()
+        s.scan()
+        snap = {x["name"]: x for x in s.snapshot()}["t"]
+        self.assertEqual(snap["jitter_min"], 10)
+
+    def test_update_config_jitter(self):
+        box = _Sandbox()
+        self.addCleanup(box.cleanup)
+        box.put("t", schedule={"type": "daily", "at": "20:00"},
+                settings={"state": "active"})
+        s = box.sched()
+        s.scan()
+        s.tick()
+        ok, code, _ = s.update_config(
+            "t", {"schedule": {"type": "daily", "at": "20:00", "jitter_min": 10}})
+        self.assertTrue(ok, code)
+        raw = json.loads((box.reg / "t.json").read_text(encoding="utf-8"))
+        self.assertEqual(raw["schedule"]["jitter_min"], 10)
+        snap = {x["name"]: x for x in s.snapshot()}["t"]
+        self.assertEqual(snap["jitter_min"], 10)
+        self.assertIn("随机 ±5 分钟", snap["schedule"])
+        # next_run 重算后落在 19:55~20:05 区间
+        dt = datetime.fromtimestamp(snap["next_run"])
+        mins = dt.hour * 60 + dt.minute + dt.second / 60
+        self.assertGreaterEqual(mins, 19 * 60 + 55)
+        self.assertLessEqual(mins, 20 * 60 + 5)
+
+    def test_update_config_jitter_invalid_rolls_back(self):
+        box = _Sandbox()
+        self.addCleanup(box.cleanup)
+        box.put("t", schedule={"type": "daily", "at": "20:00"},
+                settings={"state": "active"})
+        s = box.sched()
+        s.scan()
+        ok, code, _ = s.update_config(
+            "t", {"schedule": {"type": "daily", "at": "20:00", "jitter_min": 999}})
+        self.assertFalse(ok)
+        self.assertEqual(code, "invalid")
+        raw = json.loads((box.reg / "t.json").read_text(encoding="utf-8"))
+        self.assertNotIn("jitter_min", raw["schedule"])
+
+    def test_update_config_without_jitter_keeps_old(self):
+        """外部 patch 未带 jitter_min 时继承旧值（避免 API 调用意外清零）。"""
+        box = _Sandbox()
+        self.addCleanup(box.cleanup)
+        box.put("t", schedule={"type": "daily", "at": "20:00", "jitter_min": 10},
+                settings={"state": "active"})
+        s = box.sched()
+        s.scan()
+        ok, code, _ = s.update_config(
+            "t", {"schedule": {"type": "daily", "at": "21:00"}})
+        self.assertTrue(ok, code)
+        raw = json.loads((box.reg / "t.json").read_text(encoding="utf-8"))
+        self.assertEqual(raw["schedule"]["jitter_min"], 10)
+        self.assertEqual(raw["schedule"]["at"], "21:00")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

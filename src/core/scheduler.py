@@ -22,6 +22,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import random
 import threading
 import time
 from datetime import datetime, timedelta
@@ -31,6 +32,7 @@ from . import audit, runner
 
 GRACE_SEC = 60.0          # 到点宽限：超过它还没轮上执行即判"错过"
 TICK_SEC = 1.0
+JITTER_MAX_MIN = 720      # jitter_min 上限（±6 小时）
 
 
 def _dur(t0: float) -> int:
@@ -76,6 +78,8 @@ class CronSpec:
         self.schedule_times: list[tuple[int, int]] = []
         self.schedule_days: list[int] = []        # weekly：weekday 0=周一 … 6=周日
         self.every_sec: float = 0.0
+        self.jitter_min: int = 0                  # 随机浮动总跨度（分钟）：基准时刻 ± jitter_min/2
+        self.jitter_sec: float = 0.0
         self.timeout_sec: float = 300.0
         self.catch_up: bool = False
         self.order: float | None = None
@@ -217,6 +221,30 @@ class CronSpec:
         self.schedule_times = sorted(set(times))
         if not self.schedule_times:
             return [f"{label} 的 at 不能为空"]
+        return self._apply_jitter(sched, label)
+
+    def _apply_jitter(self, sched: dict, label: str) -> list[str]:
+        """解析随机浮动 jitter_min（整数分钟，总跨度）：触发时刻 = 基准 ± jitter_min/2，随机到秒。"""
+        raw = sched.get("jitter_min", 0)
+        if raw is None:
+            raw = 0
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or float(raw) != int(raw):
+            return [f"{label} 的 jitter_min 需为非负整数（分钟），得到 {raw!r}"]
+        jitter = int(raw)
+        if jitter < 0:
+            return [f"{label} 的 jitter_min 不能为负，得到 {jitter}"]
+        if jitter > JITTER_MAX_MIN:
+            return [f"{label} 的 jitter_min 不能超过 {JITTER_MAX_MIN} 分钟，得到 {jitter}"]
+        if jitter > 0 and len(self.schedule_times) > 1:
+            # 相邻时点（含跨天首尾）的随机区间不能交叉：总跨度 ≤ 最小间隔
+            mins = sorted(h * 60 + m for h, m in self.schedule_times)
+            gaps = [b - a for a, b in zip(mins, mins[1:], strict=False)]
+            gaps.append(mins[0] + 1440 - mins[-1])
+            gap = min(gaps)
+            if jitter > gap:
+                return [f"{label} 的 jitter_min（{jitter}）不能超过相邻时点最小间隔（{gap} 分钟）"]
+        self.jitter_min = jitter
+        self.jitter_sec = jitter * 60.0
         return []
 
     def _apply_interval(self, sched: dict) -> list[str]:
@@ -252,19 +280,20 @@ class CronSpec:
     @property
     def schedule_desc(self) -> str:
         """一句话摘要（面板/登记簿用）。"""
+        jitter = f"（随机 ±{self.jitter_min / 2:g} 分钟）" if self.jitter_min else ""
         if self.schedule_type == "daily" and self.schedule_times:
             if len(self.schedule_times) == 1:
                 h, m = self.schedule_times[0]
-                return f"每天 {h:02d}:{m:02d}"
+                return f"每天 {h:02d}:{m:02d}{jitter}"
             return "每天 " + ", ".join(f"{h:02d}:{m:02d}"
-                                       for h, m in self.schedule_times)
+                                       for h, m in self.schedule_times) + jitter
         if self.schedule_type == "weekly" and not self.schedule_days:
             return "每周（未选择星期，不执行）"
         if (self.schedule_type == "weekly" and self.schedule_days
                 and self.schedule_times):
             days = "、".join(_WEEKDAY_NAMES[d] for d in self.schedule_days)
             times = ", ".join(f"{h:02d}:{m:02d}" for h, m in self.schedule_times)
-            return f"每周{days} {times}"
+            return f"每周{days} {times}{jitter}"
         if self.schedule_type == "interval" and self.every_sec >= 5:
             if self.every_sec % 3600 == 0:
                 return f"每 {int(self.every_sec // 3600)} 小时"
@@ -274,23 +303,47 @@ class CronSpec:
         return "未知"
 
 
-def _next_daily(times: list[tuple[int, int]], after: float) -> float:
+def _check_times_patch(sched: dict, stype: str) -> str:
+    """daily/weekly 的 at 与 jitter_min 形状校验；合法返回空串。"""
+    at = sched.get("at")
+    if not (isinstance(at, str) or (isinstance(at, list) and len(at) > 0)):
+        return f'{stype} 的 at 需为 "HH:MM" 或非空时刻数组'
+    if "jitter_min" in sched:
+        j = sched.get("jitter_min")
+        if (isinstance(j, bool) or not isinstance(j, (int, float))
+                or float(j) != int(j) or int(j) < 0):
+            return "jitter_min 需为非负整数（分钟）"
+    return ""
+
+
+def _apply_jitter(cand: datetime, jitter_sec: float) -> float:
+    """基准时刻 ± jitter_sec/2 内随机取秒级偏移，夹紧到候选日当天 [00:00:00, 23:59:59]。"""
+    if jitter_sec <= 0:
+        return cand.timestamp()
+    ts = cand.timestamp() + random.uniform(-jitter_sec / 2.0, jitter_sec / 2.0)
+    day_start = cand.replace(hour=0, minute=0, second=0, microsecond=0)
+    day_end = day_start + timedelta(days=1) - timedelta(seconds=1)
+    return min(max(ts, day_start.timestamp()), day_end.timestamp())
+
+
+def _next_daily(times: list[tuple[int, int]], after: float,
+                jitter_sec: float = 0.0) -> float:
     """after 之后的下一时刻：取 times（升序）中未来的最近一个；全过则明天最早。"""
     dt = datetime.fromtimestamp(after)
     for h, m in sorted(times):
         cand = dt.replace(hour=h, minute=m, second=0, microsecond=0)
         if cand.timestamp() > after:
-            return cand.timestamp()
+            return _apply_jitter(cand, jitter_sec)
     h, m = min(times)
-    return (dt + timedelta(days=1)).replace(
-        hour=h, minute=m, second=0, microsecond=0).timestamp()
+    return _apply_jitter((dt + timedelta(days=1)).replace(
+        hour=h, minute=m, second=0, microsecond=0), jitter_sec)
 
 
 _WEEKDAY_NAMES = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
 
 def _next_weekly(days: list[int], times: list[tuple[int, int]],
-                 after: float) -> float:
+                 after: float, jitter_sec: float = 0.0) -> float:
     """after 之后下一个匹配（星期 + 时刻）；days 用 weekday 0=周一 … 6=周日。"""
     base = datetime.fromtimestamp(after)
     for offset in range(0, 8):
@@ -300,11 +353,11 @@ def _next_weekly(days: list[int], times: list[tuple[int, int]],
         for h, m in sorted(times):
             cand = day.replace(hour=h, minute=m, second=0, microsecond=0)
             if cand.timestamp() > after:
-                return cand.timestamp()
+                return _apply_jitter(cand, jitter_sec)
     # 兜底（days 非空时理论上不可达）：排到 7 天后最早时刻
     h, m = min(times)
-    return (base + timedelta(days=7)).replace(
-        hour=h, minute=m, second=0, microsecond=0).timestamp()
+    return _apply_jitter((base + timedelta(days=7)).replace(
+        hour=h, minute=m, second=0, microsecond=0), jitter_sec)
 
 
 class Scheduler:
@@ -489,6 +542,7 @@ class Scheduler:
                     "days": ([d + 1 for d in spec.schedule_days]
                              if spec.schedule_days else None),
                     "every_sec": spec.every_sec if spec.every_sec >= 5 else None,
+                    "jitter_min": spec.jitter_min,
                     "timeout_sec": spec.timeout_sec,
                     "catch_up": spec.catch_up,
                     "running": name in self.running,
@@ -511,10 +565,11 @@ class Scheduler:
     def _next_for(self, spec: CronSpec, after: float) -> float | None:
         """按类型算下一个计划时刻；interval 返回 None（由调用方按周期处理）。"""
         if spec.schedule_type == "daily" and spec.schedule_times:
-            return _next_daily(spec.schedule_times, after)
+            return _next_daily(spec.schedule_times, after, spec.jitter_sec)
         if (spec.schedule_type == "weekly" and spec.schedule_days
                 and spec.schedule_times):
-            return _next_weekly(spec.schedule_days, spec.schedule_times, after)
+            return _next_weekly(spec.schedule_days, spec.schedule_times, after,
+                                spec.jitter_sec)
         return None
 
     def _init_next_run(self, spec: CronSpec, now: float) -> float:
@@ -656,10 +711,9 @@ class Scheduler:
         if stype not in ("daily", "weekly", "interval"):
             return None, "schedule.type 仅支持 daily/weekly/interval"
         if stype in ("daily", "weekly"):
-            at = sched.get("at")
-            ok_at = isinstance(at, str) or (isinstance(at, list) and len(at) > 0)
-            if not ok_at:
-                return None, f'{stype} 的 at 需为 "HH:MM" 或非空时刻数组'
+            err = _check_times_patch(sched, stype)
+            if err:
+                return None, err
         if stype == "weekly":
             days = sched.get("days")
             if not isinstance(days, list) or not days:
@@ -680,6 +734,12 @@ class Scheduler:
         """写回注册条并重解析；新配置无效则回滚。"""
         old_settings = dict(spec.raw.get("settings") or {})
         old_schedule = spec.raw.get("schedule")
+        if schedule_patch is not None:
+            # 外部 patch 没带 jitter_min 时继承旧值（面板总会带上；避免 API 调用意外清零）
+            old_jitter = (old_schedule.get("jitter_min")
+                          if isinstance(old_schedule, dict) else None)
+            if "jitter_min" not in schedule_patch and old_jitter is not None:
+                schedule_patch = {**schedule_patch, "jitter_min": old_jitter}
         ok = True
         if runtime_patch:
             ok = self._set_settings(name, runtime_patch) and ok

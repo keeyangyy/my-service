@@ -586,6 +586,7 @@
           : (memo.days && memo.days.length ? memo.days.slice() : [1, 2, 3, 4, 5]),
         every_sec: (cur.schedule_type === "interval" && cur.every_sec)
           ? cur.every_sec : (memo.every_sec || 3600),
+        jitter_min: cur.jitter_min || 0,
         timeout_sec: cur.timeout_sec != null ? cur.timeout_sec : 300,
         catch_up: !!cur.catch_up,
       };
@@ -721,6 +722,25 @@
     grp1.appendChild(atList);
     grp1.appendChild(addAt);
 
+    // 随机浮动：daily/weekly 每个时刻在 ± jitter_min/2 内随机到秒（0 = 不随机）
+    var jitterRow = cfgEl("div", "cfg-row");
+    var jitterLab = cfgEl("span", "cfg-label", null, "🎲 随机浮动");
+    jitterLab.title = "总跨度（分钟）：每个执行时刻在前后各一半跨度内随机取秒级时间触发";
+    jitterRow.appendChild(jitterLab);
+    var jitterInp = cfgEl("input", "cfg-num", "jitter");
+    jitterInp.type = "number"; jitterInp.min = "0"; jitterInp.step = "1";
+    jitterInp.title = "填 5 → 设定时刻前后各 2.5 分钟内随机到秒；0 = 不随机";
+    jitterInp.addEventListener("change", function () {
+      var cur = cronData.get(c.name) || c;
+      var d = cronDraft(bar, cur);
+      var v = parseInt(jitterInp.value, 10);
+      d.jitter_min = (isNaN(v) || v < 0) ? 0 : v;
+      syncCronConfig(bar, cur);
+    });
+    jitterRow.appendChild(jitterInp);
+    jitterRow.appendChild(cfgEl("span", "cfg-unit-txt", null, "分钟"));
+    grp1.appendChild(jitterRow);
+
     var iv = cfgEl("span", "cfg-iv");
     var n = cfgEl("input", "cfg-num", "every");
     n.type = "number"; n.min = "1"; n.title = "执行间隔";
@@ -791,6 +811,7 @@
         var vals = cronAtValues(atList);
         if (!vals.length) { toast("至少保留一个执行时刻", "warn"); return; }
         patch.schedule.at = vals;
+        patch.schedule.jitter_min = d.jitter_min || 0;
         if (d.schedule_type === "weekly") {
           if (!d.days.length) { toast("每周执行至少选择一天", "warn"); return; }
           patch.schedule.days = d.days.slice().sort(function (a, b) { return a - b; });
@@ -846,9 +867,13 @@
     var atList = bar.querySelector('[data-role="at"]');
     var daysBox = bar.querySelector('[data-role="days"]');
     var ivEl = bar.querySelector('[data-role="every"]');
+    var jitterEl = bar.querySelector('[data-role="jitter"]');
     if (atList) atList.hidden = (mode !== "daily" && mode !== "weekly");
     if (daysBox) daysBox.hidden = (mode !== "weekly");
     if (ivEl && ivEl.parentNode) ivEl.parentNode.hidden = (mode !== "interval");
+    if (jitterEl && jitterEl.parentNode) {
+      jitterEl.parentNode.hidden = (mode !== "daily" && mode !== "weekly");
+    }
     // 星期多选高亮：草稿优先，其次服务端值（草稿态也要显示当前选择）
     var daysSel = (bar._draft && bar._draft.days) ? bar._draft.days
       : (Array.isArray(c.days) ? c.days : []);
@@ -882,6 +907,7 @@
       setVal(every, d.val);
     }
     setVal(bar.querySelector('[data-role="timeout"]'), c.timeout_sec);
+    setVal(bar.querySelector('[data-role="jitter"]'), c.jitter_min || 0);
     var cu = bar.querySelector('[data-role="catch_up"]');
     if (cu) cu.checked = !!c.catch_up;
     Array.prototype.slice.call(bar.querySelectorAll("input,select,button.seg-btn")).forEach(function (el) {

@@ -120,6 +120,7 @@ http → port → pidfile → process → 框架句柄
 | `at` | `["09:00"]` | daily/weekly 的执行时刻 |
 | `days` | `[]` | weekly 的星期（1=周一…7=周日）；**空 = 不调度** |
 | `every_sec` | `3600` | interval 间隔，下限 10 秒 |
+| `jitter_min` | `0` | daily/weekly 随机浮动总跨度（整数分钟）：每个时刻 ± 一半跨度内随机到秒；0 = 不随机；上限 720 且不超过相邻时点最小间隔 |
 
 task 缺省 `schedule` 时按 daily 09:00 计划，但 `task` 的 `state` 默认 `disabled`——注册后需手动启用才调度。
 
