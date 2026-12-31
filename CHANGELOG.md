@@ -2,6 +2,15 @@
 
 本文件记录 my-service 的版本发布历史。版本号在 `src/core/host.py` 的 `VERSION` 常量维护，与 git tag 同步。
 
+## v1.1.2（2027-01-01）
+
+### 修复
+
+- 源码工作区（`.git` 存在）更新改为覆盖式合并，不再整目录替换
+  - 只覆盖包内文件，保留工作区里发布包没有的文件（`docs/design/`、`docs/analysis/`、`docs/architecture.md`、`run/Dashboard.url` 等）
+  - 源码工作区不写 `data/bak/code-prev/` 备份（由 git 恢复/回滚）
+  - 安装包部署（无 `.git`）行为不变：整目录替换 + 备份
+
 ## v1.1.1（2026-12-31）
 
 ### 修复
